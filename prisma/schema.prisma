@@ -1,0 +1,183 @@
+// COD Autopilot — unified schema (base + scale + shopify)
+generator client { provider = "prisma-client-js" }
+datasource db { provider = "postgresql"; url = env("DATABASE_URL") }
+
+// ---------- Tenancy & auth ----------
+model Org {
+  id         String   @id @default(cuid())
+  name       String
+  webhookId  String   @unique @default(cuid())
+  createdAt  DateTime @default(now())
+  users      User[]
+  orders     Order[]
+  couriers   CourierConfig[]
+  reconciles Reconciliation[]
+  rtoLogs    RtoLog[]
+  inbox      WebhookInbox[]
+  shopify    ShopifyConnection[]
+}
+
+model User {
+  id        String   @id @default(cuid())
+  orgId     String
+  org       Org      @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  email     String   @unique
+  name      String
+  password  String
+  role      String   @default("owner")
+  createdAt DateTime @default(now())
+  @@index([orgId])
+}
+
+// ---------- Courier config (abstraction as data) ----------
+model CourierConfig {
+  id              String     @id @default(cuid())
+  orgId           String
+  org             Org        @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  courier         Courier
+  enabled         Boolean    @default(true)
+  apiKey          String?
+  apiPassword     String?
+  baseUrl         String?
+  settlementModel Settlement @default(ON_DELIVERY)
+  @@unique([orgId, courier])
+  @@index([orgId])
+}
+
+// ---------- Orders (the spine) ----------
+model Order {
+  id           String      @id @default(cuid())
+  orgId        String
+  org          Org         @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  externalId   String
+  channel      String      @default("manual")  // manual | shopify | woocommerce | ...
+  customerName String
+  phone        String
+  address      String
+  city         String
+  items        Json?
+  orderValue   Decimal     @db.Decimal(12, 2)
+  codAmount    Decimal     @default(0) @db.Decimal(12, 2)
+  paymentType  PaymentType @default(COD)
+  courier      Courier?
+  cn           String?
+  awbUrl       String?
+  status       OrderStatus @default(NEW)
+  gate         GateDecision @default(AUTO_BOOK)
+  statusAt     DateTime    @default(now())
+  createdAt    DateTime    @default(now())
+  reconciliation Reconciliation?
+  riskAssessment RiskAssessment?
+  rtoLogs        RtoLog[]
+  @@unique([orgId, externalId])
+  @@index([orgId, status])
+  @@index([orgId, cn])
+}
+
+model RtoLog {
+  id        String    @id @default(cuid())
+  orgId     String
+  org       Org       @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  orderId   String
+  order     Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  courier   Courier
+  reason    RtoReason @default(OTHER)
+  reattempt Boolean   @default(false)
+  createdAt DateTime  @default(now())
+  @@index([orgId])
+  @@index([orderId])
+}
+
+model Reconciliation {
+  id              String      @id @default(cuid())
+  orgId           String
+  org             Org         @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  orderId         String      @unique
+  order           Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  cn              String
+  codExpected     Decimal     @db.Decimal(12, 2)
+  amountRemitted  Decimal     @default(0) @db.Decimal(12, 2)
+  remittanceDate  DateTime?
+  settlementModel Settlement  @default(ON_DELIVERY)
+  matchStatus     MatchStatus @default(PENDING)
+  variance        Decimal     @default(0) @db.Decimal(12, 2)
+  updatedAt       DateTime    @updatedAt
+  @@index([orgId, matchStatus])
+}
+
+// ---------- Durable webhook inbox (persist-then-process) ----------
+model WebhookInbox {
+  id        String      @id @default(cuid())
+  orgId     String
+  org       Org         @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  courier   Courier
+  hash      String      @unique
+  payload   Json
+  status    InboxStatus @default(PENDING)
+  note      String?
+  createdAt DateTime    @default(now())
+  @@index([status, createdAt])
+  @@index([orgId])
+}
+
+// ---------- Transactional outbox (reliable side-effects) ----------
+model Outbox {
+  id        String       @id @default(cuid())
+  type      String        // whatsapp | shopify_fulfillment
+  dedupKey  String       @unique
+  payload   Json
+  status    OutboxStatus @default(PENDING)
+  attempts  Int          @default(0)
+  createdAt DateTime     @default(now())
+  @@index([status, createdAt])
+}
+
+// ---------- Remittance reconciliation runs (idempotent, resumable) ----------
+model RemittanceRun {
+  id          String    @id @default(cuid())
+  orgId       String
+  fingerprint String    @unique
+  status      RunStatus @default(PENDING)
+  lineCount   Int
+  summary     Json
+  createdAt   DateTime  @default(now())
+  @@index([orgId, createdAt])
+}
+
+// ---------- Shopify connections (encrypted token at rest) ----------
+model ShopifyConnection {
+  id          String   @id @default(cuid())
+  orgId       String
+  org         Org      @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  shopDomain  String   @unique
+  accessToken String
+  scopes      String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  @@index([orgId])
+}
+
+// ---------- Risk assessment (fake-order / RTO scoring) ----------
+model RiskAssessment {
+  id        String       @id @default(cuid())
+  orderId   String       @unique
+  order     Order        @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  score     Int
+  band      RiskBand
+  decision  GateDecision
+  reasons   Json
+  createdAt DateTime     @default(now())
+}
+
+// ---------- Enums ----------
+enum Courier { POSTEX LEOPARDS TRAX TCS MP BLUEEX }
+enum PaymentType { COD PREPAID }
+enum Settlement { ADVANCE ON_DELIVERY }
+enum OrderStatus { NEW BOOKED PICKED_UP IN_TRANSIT OUT_FOR_DELIVERY FAILED_ATTEMPT RTO_INITIATED DELIVERED RTO_RECEIVED }
+enum RtoReason { UNAVAILABLE REFUSED BAD_ADDRESS FRAUD_SUSPECTED NO_CONTACT OTHER }
+enum MatchStatus { PENDING MATCHED SHORT OVER DELIVERED_UNREMITTED }
+enum InboxStatus { PENDING DONE }
+enum OutboxStatus { PENDING DONE FAILED }
+enum RunStatus { PENDING DONE }
+enum RiskBand { LOW MEDIUM HIGH }
+enum GateDecision { AUTO_BOOK AWAIT_CONFIRMATION HOLD_REVIEW }

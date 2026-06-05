@@ -1,0 +1,33 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: cod, POSTGRES_PASSWORD: cod, POSTGRES_DB: cod }
+    volumes: [pg:/var/lib/postgresql/data]
+    ports: ["5432:5432"]
+    healthcheck: { test: ["CMD-SHELL","pg_isready -U cod"], interval: 5s, timeout: 3s, retries: 10 }
+  redis:
+    image: redis:7-alpine
+    volumes: [redis:/data]
+    ports: ["6379:6379"]
+  web:
+    build: { context: ., target: web }
+    environment:
+      DATABASE_URL: postgresql://cod:cod@postgres:5432/cod?schema=public
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: change-me
+      APP_URL: http://localhost:3000
+      ASYNC_WEBHOOKS: "true"
+      COURIER_MOCK: "true"
+      BSP_MOCK: "true"
+    depends_on: { postgres: { condition: service_healthy }, redis: { condition: service_started } }
+    ports: ["3000:3000"]
+  worker:
+    build: { context: ., target: build }
+    command: npm run worker
+    environment:
+      DATABASE_URL: postgresql://cod:cod@postgres:5432/cod?schema=public
+      REDIS_URL: redis://redis:6379
+      COURIER_MOCK: "true"
+      BSP_MOCK: "true"
+    depends_on: { postgres: { condition: service_healthy }, redis: { condition: service_started } }
+volumes: { pg: {}, redis: {} }
